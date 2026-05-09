@@ -1,0 +1,110 @@
+name: wasm-image
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/wasm-image.yml
+      - Cargo.toml
+      - Cargo.lock
+      - objectstorage/**
+      - vendor/higress-wasm-rust/**
+  push:
+    branches:
+      - master
+      - main
+    paths:
+      - .github/workflows/wasm-image.yml
+      - Cargo.toml
+      - Cargo.lock
+      - objectstorage/**
+      - vendor/higress-wasm-rust/**
+  workflow_dispatch:
+    inputs:
+      push_to_registry:
+        description: Push the built image to ghcr.io
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: wasm-image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build wasm image tarball
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: objectstorage/Dockerfile
+          outputs: type=docker,dest=/tmp/objectstorage-wasm-image.tar
+          tags: local/objectstorage-wasm:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Upload wasm image artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: objectstorage-wasm-image
+          path: /tmp/objectstorage-wasm-image.tar
+          if-no-files-found: error
+
+  publish-image:
+    needs: build-image
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.push_to_registry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Download wasm image artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: objectstorage-wasm-image
+          path: /tmp
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ github.event.repository.name }}-objectstorage
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=ref,event=branch
+            type=sha,prefix=sha-
+
+      - name: Load local image
+        run: docker load --input /tmp/objectstorage-wasm-image.tar
+
+      - name: Log in to ghcr.io
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Tag and push wasm image
+        env:
+          SOURCE_IMAGE: local/objectstorage-wasm:${{ github.sha }}
+          TARGET_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          printf '%s\n' "$TARGET_TAGS" | while IFS= read -r tag; do
+            [ -n "$tag" ] || continue
+            docker tag "$SOURCE_IMAGE" "$tag"
+            docker push "$tag"
+          done
