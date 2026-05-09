@@ -28,6 +28,10 @@ struct PluginConfig {
     domain: String,
     #[serde(default)]
     domains: Vec<String>,
+    #[serde(default)]
+    path_prefix: String,
+    #[serde(default)]
+    path_prefixes: Vec<String>,
 }
 
 impl Default for PluginConfig {
@@ -36,6 +40,8 @@ impl Default for PluginConfig {
             enable_content_disposition: default_enable_content_disposition(),
             domain: String::new(),
             domains: Vec::new(),
+            path_prefix: String::new(),
+            path_prefixes: Vec::new(),
         }
     }
 }
@@ -129,15 +135,20 @@ impl HttpContextWrapper<PluginConfig> for ObjectStorageHttp {
             .get(":authority")
             .map(String::as_str)
             .unwrap_or_default();
-        self.should_handle_response = should_handle_host(&self.config, authority);
+        let path = headers.get(":path").map(String::as_str).unwrap_or_default();
+        self.should_handle_response = should_handle_request(&self.config, authority, path);
         HeaderAction::Continue
     }
 
     fn on_http_response_complete_headers(
         &mut self,
-        _headers: &multimap::MultiMap<String, String>,
+        headers: &multimap::MultiMap<String, String>,
     ) -> HeaderAction {
         if !self.should_handle_response {
+            return HeaderAction::Continue;
+        }
+
+        if is_redirect_response(headers.get(":status").map(String::as_str)) {
             return HeaderAction::Continue;
         }
 
@@ -154,11 +165,15 @@ fn should_force_attachment(current: Option<&str>) -> bool {
     !current.is_some_and(is_attachment_content_disposition)
 }
 
-fn should_handle_host(config: &PluginConfig, authority: &str) -> bool {
+fn should_handle_request(config: &PluginConfig, authority: &str, path: &str) -> bool {
     if !config.enable_content_disposition {
         return false;
     }
 
+    should_handle_host(config, authority) && should_handle_path(config, path)
+}
+
+fn should_handle_host(config: &PluginConfig, authority: &str) -> bool {
     let request_host = normalize_host(authority);
     if request_host.is_empty() {
         return false;
@@ -168,6 +183,27 @@ fn should_handle_host(config: &PluginConfig, authority: &str) -> bool {
         .chain(config.domains.iter().map(String::as_str))
         .map(normalize_host)
         .any(|configured_host| !configured_host.is_empty() && configured_host == request_host)
+}
+
+fn should_handle_path(config: &PluginConfig, path: &str) -> bool {
+    let request_path = normalize_request_path(path);
+    if request_path.is_empty() {
+        return false;
+    }
+
+    let prefixes = iter::once(config.path_prefix.as_str())
+        .chain(config.path_prefixes.iter().map(String::as_str))
+        .map(normalize_path_prefix)
+        .filter(|prefix| !prefix.is_empty())
+        .collect::<Vec<_>>();
+
+    if prefixes.is_empty() {
+        return true;
+    }
+
+    prefixes
+        .into_iter()
+        .any(|prefix| request_path.starts_with(prefix.as_str()))
 }
 
 fn is_attachment_content_disposition(value: &str) -> bool {
@@ -181,6 +217,12 @@ fn is_attachment_content_disposition(value: &str) -> bool {
 
 fn default_enable_content_disposition() -> bool {
     false
+}
+
+fn is_redirect_response(status: Option<&str>) -> bool {
+    status
+        .and_then(|status| status.trim().parse::<u16>().ok())
+        .is_some_and(|status| (300..400).contains(&status))
 }
 
 fn normalize_host(authority: &str) -> String {
@@ -203,11 +245,33 @@ fn normalize_host(authority: &str) -> String {
     host.trim_end_matches('.').to_ascii_lowercase()
 }
 
+fn normalize_request_path(path: &str) -> String {
+    path.trim()
+        .split_once('?')
+        .map_or(path.trim(), |(path, _)| path)
+        .trim()
+        .to_string()
+}
+
+fn normalize_path_prefix(prefix: &str) -> String {
+    let prefix = prefix.trim();
+    if prefix.is_empty() {
+        return String::new();
+    }
+
+    if prefix.starts_with('/') {
+        prefix.to_string()
+    } else {
+        format!("/{}", prefix)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        PluginConfig, is_attachment_content_disposition, normalize_host, should_force_attachment,
-        should_handle_host,
+        PluginConfig, is_attachment_content_disposition, is_redirect_response, normalize_host,
+        normalize_path_prefix, normalize_request_path, should_force_attachment, should_handle_host,
+        should_handle_path, should_handle_request,
     };
 
     #[test]
@@ -245,6 +309,8 @@ mod tests {
             enable_content_disposition: true,
             domain: "download.example.com".to_string(),
             domains: Vec::new(),
+            path_prefix: String::new(),
+            path_prefixes: Vec::new(),
         };
 
         assert!(should_handle_host(&config, "download.example.com"));
@@ -258,6 +324,8 @@ mod tests {
             enable_content_disposition: true,
             domain: String::new(),
             domains: vec!["a.example.com".to_string(), "b.example.com".to_string()],
+            path_prefix: String::new(),
+            path_prefixes: Vec::new(),
         };
 
         assert!(should_handle_host(&config, "a.example.com"));
@@ -278,9 +346,15 @@ mod tests {
             enable_content_disposition: false,
             domain: "download.example.com".to_string(),
             domains: Vec::new(),
+            path_prefix: String::new(),
+            path_prefixes: Vec::new(),
         };
 
-        assert!(!should_handle_host(&config, "download.example.com"));
+        assert!(!should_handle_request(
+            &config,
+            "download.example.com",
+            "/bucket/file.pdf"
+        ));
     }
 
     #[test]
@@ -291,7 +365,11 @@ mod tests {
         };
 
         assert!(!config.enable_content_disposition);
-        assert!(!should_handle_host(&config, "download.example.com"));
+        assert!(!should_handle_request(
+            &config,
+            "download.example.com",
+            "/bucket/file.pdf"
+        ));
     }
 
     #[test]
@@ -304,5 +382,80 @@ mod tests {
             normalize_host("download.example.com."),
             "download.example.com"
         );
+    }
+
+    #[test]
+    fn path_prefix_defaults_to_all_paths_when_not_configured() {
+        let config = PluginConfig {
+            enable_content_disposition: true,
+            domain: "download.example.com".to_string(),
+            ..PluginConfig::default()
+        };
+
+        assert!(should_handle_request(
+            &config,
+            "download.example.com",
+            "/bucket/file.pdf"
+        ));
+    }
+
+    #[test]
+    fn only_handle_configured_path_prefix() {
+        let config = PluginConfig {
+            enable_content_disposition: true,
+            domain: "download.example.com".to_string(),
+            path_prefix: "/bucket/private/".to_string(),
+            ..PluginConfig::default()
+        };
+
+        assert!(should_handle_path(&config, "/bucket/private/file.pdf"));
+        assert!(should_handle_path(
+            &config,
+            "/bucket/private/file.pdf?download=1"
+        ));
+        assert!(!should_handle_path(&config, "/bucket/public/file.pdf"));
+        assert!(should_handle_request(
+            &config,
+            "download.example.com",
+            "/bucket/private/file.pdf"
+        ));
+        assert!(!should_handle_request(
+            &config,
+            "download.example.com",
+            "/bucket/public/file.pdf"
+        ));
+    }
+
+    #[test]
+    fn support_multiple_path_prefixes() {
+        let config = PluginConfig {
+            enable_content_disposition: true,
+            domain: "download.example.com".to_string(),
+            path_prefixes: vec!["/a/".to_string(), "b/".to_string()],
+            ..PluginConfig::default()
+        };
+
+        assert!(should_handle_path(&config, "/a/file.txt"));
+        assert!(should_handle_path(&config, "/b/file.txt"));
+        assert!(!should_handle_path(&config, "/c/file.txt"));
+    }
+
+    #[test]
+    fn redirect_responses_are_skipped() {
+        assert!(is_redirect_response(Some("302")));
+        assert!(is_redirect_response(Some(" 307 ")));
+        assert!(!is_redirect_response(Some("200")));
+        assert!(!is_redirect_response(Some("404")));
+        assert!(!is_redirect_response(None));
+    }
+
+    #[test]
+    fn normalize_path_helpers_strip_query_and_add_leading_slash() {
+        assert_eq!(
+            normalize_request_path("/bucket/file.txt?download=1"),
+            "/bucket/file.txt"
+        );
+        assert_eq!(normalize_path_prefix("bucket/private"), "/bucket/private");
+        assert_eq!(normalize_path_prefix("/bucket/private"), "/bucket/private");
     }
 }
